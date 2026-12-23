@@ -1,0 +1,251 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: FurnishFusion - Flask on EC2 Auto Scaling behind an ALB, with DynamoDB, S3, Lambda, SES and IAM
+
+Parameters:
+  GitRepoUrl:
+    Type: String
+    Description: Public HTTPS address of your GitHub repo, for example https://github.com/name/furnishfusion.git
+    AllowedPattern: 'https://github\.com/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+'
+  SenderEmail:
+    Type: String
+    Description: Your email. AWS sends a verification link to it.
+    AllowedPattern: '[^@\s]+@[^@\s]+\.[^@\s]+'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Choose the default VPC
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Choose two public subnets in different zones
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-users"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: email, AttributeType: S}]
+      KeySchema: [{AttributeName: email, KeyType: HASH}]
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-products"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-orders"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: email, AttributeType: S}
+        - {AttributeName: order_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: email, KeyType: HASH}
+        - {AttributeName: order_id, KeyType: RANGE}
+
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SessionSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString: {PasswordLength: 64, ExcludePunctuation: true}
+
+  SenderIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref SenderEmail
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]
+      Policies:
+        - PolicyName: send-order-email
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+  OrderEmailFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 15
+      Role: !GetAtt LambdaRole.Arn
+      Environment: {Variables: {SENDER_EMAIL: !Ref SenderEmail}}
+      Code:
+        ZipFile: |
+          """Sends the order confirmation email through Amazon SES."""
+          import os
+
+          import boto3
+
+
+          def handler(order, context):
+              lines = "\n".join(f"- {i['name']} x {i['qty']}: Rs. {i['price'] * i['qty']:,}" for i in order["items"])
+              body = (f"Hi {order['name']},\n\nYour order {order['order_id']} is confirmed.\n\n{lines}\n\n"
+                      f"Total: Rs. {order['total']:,}\nDelivery to: {order['address']}\n\nFurnishFusion")
+              result = boto3.client("ses").send_email(
+                  Source=os.environ["SENDER_EMAIL"],
+                  Destination={"ToAddresses": [order["email"]]},
+                  Message={"Subject": {"Data": f"FurnishFusion order {order['order_id']} confirmed"},
+                           "Body": {"Text": {"Data": body}}})
+              return result["MessageId"]
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: app-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:Scan]
+                Resource: [!GetAtt UsersTable.Arn, !GetAtt ProductsTable.Arn, !GetAtt OrdersTable.Arn]
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${AssetsBucket.Arn}/products/*"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt OrderEmailFunction.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SessionSecret
+  AppProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref AppRole]}
+
+  LoadBalancerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web traffic to the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}]
+  AppSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Only the load balancer can reach the app
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref LoadBalancerSG}
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref LoadBalancerSG]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8000
+      Protocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref TargetGroup}]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Arn: !GetAtt AppProfile.Arn}
+        MetadataOptions: {HttpTokens: required}
+        NetworkInterfaces:
+          - {DeviceIndex: 0, AssociatePublicIpAddress: true, Groups: [!Ref AppSG]}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y git python3-pip
+            useradd --system --create-home furnish
+            git clone --depth 1 "${GitRepoUrl}" /opt/furnishfusion
+            cd /opt/furnishfusion
+            python3 -m venv .venv
+            .venv/bin/pip install -r requirements.txt
+            cat > /etc/furnishfusion.env <<EOF
+            AWS_REGION=${AWS::Region}
+            TABLE_PREFIX=${AWS::StackName}
+            S3_BUCKET=${AssetsBucket}
+            ORDER_LAMBDA=${OrderEmailFunction}
+            SECRET_ARN=${SessionSecret}
+            EOF
+            set -a; . /etc/furnishfusion.env; set +a
+            .venv/bin/python seed.py
+            cat > /etc/systemd/system/furnishfusion.service <<EOF
+            [Unit]
+            After=network-online.target
+            Wants=network-online.target
+            [Service]
+            User=furnish
+            WorkingDirectory=/opt/furnishfusion
+            EnvironmentFile=/etc/furnishfusion.env
+            ExecStart=/opt/furnishfusion/.venv/bin/gunicorn -w 2 -b 0.0.0.0:8000 "app:create_app()"
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now furnishfusion
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      MinSize: "1"
+      MaxSize: "3"
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 400
+      Tags: [{Key: Name, Value: !Ref "AWS::StackName", PropagateAtLaunch: true}]
+  ScaleOnCpu:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}
+        TargetValue: 60
+
+Outputs:
+  WebsiteUrl:
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+  BucketName:
+    Description: Empty this bucket before deleting the stack
+    Value: !Ref AssetsBucket

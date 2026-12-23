@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block title %}{{ p.name }} | FurnishFusion{% endblock %}{% block body %}
+<div class="detail"><img src="{{ image_url(p.image) }}" alt="{{ p.name }}">
+<div><h1>{{ p.name }}</h1><p class="muted">{{ p.category }} · {{ p.material }}</p>
+<p>{{ p.description }}</p><p class="price">{{ p.price|inr }}</p>
+{% if p.stock > 0 %}<p>{{ p.stock }} in stock</p>
+<form method="post" action="{{ url_for('update_cart', pid=p.id) }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+<label>Quantity<input type="number" name="qty" value="1" min="1" max="10"></label>
+<button name="action" value="add">Add to cart</button></form>
+{% else %}<p>Out of stock</p>{% endif %}</div></div>{% endblock %}

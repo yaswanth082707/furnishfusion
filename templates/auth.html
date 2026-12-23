@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block body %}
+<form class="panel" method="post"><h1>{{ 'Create account' if mode == 'register' else 'Log in' }}</h1>
+<input type="hidden" name="csrf" value="{{ csrf_token() }}">
+{% if mode == 'register' %}<label>Name<input name="name" required autocomplete="name"></label>{% endif %}
+<label>Email<input type="email" name="email" required autocomplete="email"></label>
+<label>Password<input type="password" name="password" required {% if mode == 'register' %}minlength="8" autocomplete="new-password"{% else %}autocomplete="current-password"{% endif %}></label>
+<button>{{ 'Create account' if mode == 'register' else 'Log in' }}</button>
+<p>{% if mode == 'register' %}Have an account? <a href="{{ url_for('login') }}">Log in</a>{% else %}New here? <a href="{{ url_for('register') }}">Create account</a>{% endif %}</p>
+</form>{% endblock %}

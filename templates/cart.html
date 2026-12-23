@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block body %}<h1>Your cart</h1>
+{% for l in lines %}<div class="row"><span><strong>{{ l.product.name }}</strong><br>{{ l.product.price|inr }} each</span>
+<form method="post" action="{{ url_for('update_cart', pid=l.product.id) }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+<input aria-label="Quantity of {{ l.product.name }}" type="number" name="qty" value="{{ l.qty }}" min="0" max="10"><button>Update</button></form>
+<strong>{{ l.total|inr }}</strong></div>{% else %}<p>Your cart is empty. <a href="{{ url_for('index') }}">Browse furniture</a></p>{% endfor %}
+{% if lines %}<p class="muted">Set quantity to 0 to remove an item.</p><p class="price">Total {{ total|inr }}</p><a class="button" href="{{ url_for('checkout') }}">Checkout</a>{% endif %}{% endblock %}

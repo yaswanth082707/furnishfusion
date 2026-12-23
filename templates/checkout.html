@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% block body %}<form class="panel" method="post"><h1>Checkout</h1>
+{% for l in lines %}<p>{{ l.product.name }} × {{ l.qty }}: {{ l.total|inr }}</p>{% endfor %}
+<p class="price">Total {{ total|inr }}</p><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+<label>Delivery address<textarea name="address" rows="4" required minlength="10"></textarea></label>
+<p class="muted">Demo project: no payment is taken.</p><button>Place order</button></form>{% endblock %}
